@@ -1,0 +1,232 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+import { Button } from './components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card';
+import { Badge } from './components/ui/badge';
+import { Icon, LogoTile } from './components/common/Icon';
+
+const API = (import.meta.env.VITE_API_URL as string | undefined) ?? '';
+type Task = { id: string; type: string; assetUrl: string; targetWidth: number; status: string; error?: string;
+  result?: { originalBytes?: number; optimizedBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; ms?: number; note?: string } };
+type NodeT = { id: string; name: string; cores?: number; online: boolean; tasksDone: number };
+type Session = { id: string; url: string; nodes: NodeT[]; tasks: Task[] };
+type Asset = { url: string; type: string };
+
+async function api(path: string, opts?: RequestInit) {
+  const r = await fetch(API + path, { headers: { 'content-type': 'application/json' }, ...opts });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `request failed (${r.status})`);
+  return data;
+}
+const kb = (n?: number | null) => n == null ? '—' : n > 1048576 ? `${(n / 1048576).toFixed(2)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+
+function Shell({ children, right }: { children: React.ReactNode; right?: React.ReactNode }) {
+  return (
+    <div className="min-h-screen bg-surface font-body text-on-surface">
+      <header className="sticky top-0 z-40 border-b border-outline-variant bg-surface">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 lg:px-6">
+          <a href="/" className="flex items-center gap-3"><LogoTile /><span className="font-label text-label-lg tracking-wide">QUBRO <span className="text-on-surface-variant">WEBBOOST</span></span></a>
+          {right}
+        </div>
+      </header>
+      <main className="mx-auto max-w-7xl px-4 py-6 lg:px-6">{children}</main>
+    </div>
+  );
+}
+
+function Host() {
+  const [url, setUrl] = useState('');
+  const [session, setSession] = useState<Session | null>(null);
+  const [tokens, setTokens] = useState<{ hostToken: string; joinToken: string } | null>(null);
+  const [qr, setQr] = useState('');
+  const [assets, setAssets] = useState<Asset[]>([]);
+  const [manual, setManual] = useState('');
+  const [width, setWidth] = useState(1080);
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    if (!session || !tokens) return;
+    try { setSession(await api(`/api/sessions/${session.id}?token=${tokens.hostToken}`)); } catch {}
+  }, [session?.id, tokens]);
+  useEffect(() => { const t = setInterval(refresh, 2500); return () => clearInterval(t); }, [refresh]);
+
+  async function create() {
+    setBusy(true); setMsg('');
+    try {
+      const s = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ url }) });
+      setTokens({ hostToken: s.hostToken, joinToken: s.joinToken });
+      setSession({ id: s.id, url: s.url, nodes: [], tasks: [] });
+      setQr(await QRCode.toDataURL(`${location.origin}${s.joinPath}`, { width: 280, margin: 1 }));
+      localStorage.setItem('webboost-session', JSON.stringify({ id: s.id, hostToken: s.hostToken, joinToken: s.joinToken, joinPath: s.joinPath }));
+      setMsg('Session created. Scan the QR with a helper phone or laptop, then scan the site for heavy assets.');
+    } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
+  }
+  async function scan() {
+    if (!session || !tokens) return; setBusy(true); setMsg('Scanning page for heavy images and 3D models…');
+    try {
+      const r = await api(`/api/sessions/${session.id}/scan`, { method: 'POST', body: JSON.stringify({ hostToken: tokens.hostToken, url }) });
+      setAssets(r.assets); setMsg(r.assets.length ? `Found ${r.assets.length} graphical assets.` : 'No image/model assets found in the page HTML. Add asset URLs manually below.');
+    } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
+  }
+  async function dispatch(list: Asset[]) {
+    if (!session || !tokens || !list.length) return; setBusy(true);
+    try {
+      await api(`/api/sessions/${session.id}/tasks`, { method: 'POST', body: JSON.stringify({ hostToken: tokens.hostToken, assets: list, targetWidth: width }) });
+      setMsg(`Sent ${list.length} task(s) to helper devices. Keep this tab open and watch results arrive.`);
+      await refresh();
+    } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
+  }
+
+  const done = session?.tasks.filter(t => t.status === 'done') ?? [];
+  const saved = done.reduce((a, t) => a + Math.max(0, (t.result?.originalBytes ?? 0) - (t.result?.optimizedBytes ?? 0)), 0);
+  return (
+    <Shell right={<Badge variant="muted">{session ? `${session.nodes.filter(n => n.online).length} helper(s) online` : 'No session'}</Badge>}>
+      <div className="mb-6">
+        <h1 className="text-3xl font-semibold tracking-tight">Your network is your supercomputer — for the web.</h1>
+        <p className="mt-2 max-w-3xl text-on-surface-variant">Heavy graphical sites lag on phones mostly because of oversized images and 3D models. Qubro WebBoost pairs helper devices by QR and offloads decoding, resizing and re-encoding those assets to mobile size, so the phone downloads and renders far less.</p>
+      </div>
+      <div className="grid gap-4 lg:grid-cols-3">
+        <Card className="lg:col-span-2">
+          <CardHeader><CardTitle>1 · Website & session</CardTitle><CardDescription>Enter a graphical website, create a session, pair helpers by QR.</CardDescription></CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.com/heavy-page" className="h-10 flex-1 rounded-md border border-outline-variant bg-surface-container px-3 text-sm outline-none focus:border-outline" />
+              <Button onClick={create} disabled={busy}>Create session</Button>
+              <Button variant="secondary" onClick={scan} disabled={busy || !session}>Scan assets</Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-sm text-on-surface-variant">
+              <label>Mobile target width <input type="number" value={width} min={320} max={2560} onChange={e => setWidth(Number(e.target.value))} className="ml-1 h-8 w-24 rounded-md border border-outline-variant px-2" /> px</label>
+              <button className="underline" onClick={() => { setUrl('https://picsum.photos/2400/1600'); setManual('https://picsum.photos/2400/1600'); }}>Use a demo heavy image</button>
+            </div>
+            {msg && <p className="rounded-md bg-surface-container-low px-3 py-2 text-sm">{msg}</p>}
+            {assets.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between"><span className="text-sm font-medium">{assets.length} assets found</span>
+                <Button size="sm" onClick={() => dispatch(assets)} disabled={busy}>Optimize all on helpers</Button></div>
+                <ul className="max-h-48 space-y-1 overflow-auto text-xs text-on-surface-variant">
+                  {assets.map(a => <li key={a.url} className="flex justify-between gap-2"><span className="truncate">{a.url}</span><Badge variant="muted">{a.type}</Badge></li>)}
+                </ul>
+              </div>
+            )}
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input value={manual} onChange={e => setManual(e.target.value)} placeholder="…or paste one heavy image / .glb URL" className="h-10 flex-1 rounded-md border border-outline-variant bg-surface-container px-3 text-sm outline-none" />
+              <Button variant="secondary" disabled={busy || !session || !manual} onClick={() => dispatch([{ url: manual, type: /\.(glb|gltf)(\?|#|$)/i.test(manual) ? 'glb' : 'image' }])}>Send to helpers</Button>
+            </div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>2 · Pair helper devices</CardTitle><CardDescription>Phones or laptops scan and become compute nodes. No install, no account.</CardDescription></CardHeader>
+          <CardContent className="flex flex-col items-center gap-3">
+            {qr ? <img src={qr} alt="Join QR code" className="h-56 w-56 rounded-lg border border-outline-variant" /> : <div className="flex h-56 w-56 items-center justify-center rounded-lg border border-dashed border-outline-variant text-sm text-on-surface-variant">Create a session first</div>}
+            {session && tokens && <code className="break-all text-center text-xs text-on-surface-variant">{location.origin}/join/{session.id}.{tokens.joinToken}</code>}
+            <div className="w-full space-y-1 text-sm">
+              {session?.nodes.map(n => <div key={n.id} className="flex justify-between"><span><Icon name="smartphone" className="mr-1 text-[16px]" />{n.name}</span><Badge variant={n.online ? "success" : "muted"}>{n.online ? 'online' : 'offline'} · {n.tasksDone} done</Badge></div>)}
+              {session && !session.nodes.length && <p className="text-on-surface-variant">Waiting for the first helper…</p>}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+      <Card className="mt-4">
+        <CardHeader><CardTitle>3 · Results</CardTitle><CardDescription>{done.length} optimized · {kb(saved)} saved so far. Download the mobile-sized WebP or let the Chrome extension swap it in automatically.</CardDescription></CardHeader>
+        <CardContent>
+          {!session?.tasks.length && <p className="text-sm text-on-surface-variant">No tasks yet.</p>}
+          <div className="space-y-2">
+            {session?.tasks.map(t => (
+              <div key={t.id} className="flex flex-col gap-2 rounded-lg border border-outline-variant p-3 sm:flex-row sm:items-center">
+                {t.status === 'done' && tokens ? <img src={`/api/sessions/${session.id}/tasks/${t.id}/download?token=${tokens.hostToken}`} alt="" className="h-16 w-24 rounded object-cover" onError={e => (e.currentTarget.style.display = 'none')} /> : <div className="flex h-16 w-24 items-center justify-center rounded bg-surface-container-low text-xs">{t.type}</div>}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-medium">{t.assetUrl}</div>
+                  <div className="text-xs text-on-surface-variant">
+                    {t.status}{t.error ? ` — ${t.error}` : ''}{t.result ? ` · ${kb(t.result.originalBytes)} → ${kb(t.result.optimizedBytes)} · ${t.result.originalWidth ?? '?'}×${t.result.originalHeight ?? '?'} → ${t.result.width ?? '?'}×${t.result.height ?? '?'} · ${t.result.ms ?? '?'} ms on helper${t.result.note ? ` · ${t.result.note}` : ''}` : ''}
+                  </div>
+                </div>
+                {t.status === 'done' && tokens && <a className="text-sm underline" href={`/api/sessions/${session.id}/tasks/${t.id}/download?token=${tokens.hostToken}`}>Download WebP</a>}
+              </div>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+      <p className="mt-4 text-xs text-on-surface-variant">Honest limit: a website's own rendering/JavaScript cannot be magically offloaded. WebBoost offloads the heavy graphical asset work — decode, resize, re-encode, model inspection, prefetch — and the Chrome extension (in the repo's <code>extension/</code> folder, load unpacked) swaps optimized assets into pages you browse.</p>
+    </Shell>
+  );
+}
+
+async function runTask(task: Task) {
+  const started = performance.now();
+  const res = await fetch(`${API}/api/proxy?url=${encodeURIComponent(task.assetUrl)}`);
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `proxy ${res.status}`);
+  const blob = await res.blob();
+  const originalBytes = blob.size;
+  if (task.type === 'glb') {
+    const buf = await blob.arrayBuffer();
+    const view = new DataView(buf);
+    let note = 'GLB inspected';
+    try {
+      const jsonLen = view.getUint32(12, true);
+      const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jsonLen)));
+      const verts = (json.accessors ?? []).filter((a: any) => a.type === 'VEC3').reduce((s: number, a: any) => s + (a.count ?? 0), 0);
+      note = `GLB: ${json.meshes?.length ?? 0} meshes, ~${verts.toLocaleString()} vertices, ${(json.images?.length ?? 0)} embedded images`;
+    } catch {}
+    return { originalBytes, optimizedBytes: originalBytes, ms: Math.round(performance.now() - started), note };
+  }
+  if (task.type === 'prefetch') return { originalBytes, optimizedBytes: originalBytes, ms: Math.round(performance.now() - started), note: 'prefetched & measured' };
+  const bitmap = await createImageBitmap(blob);
+  const scale = Math.min(1, task.targetWidth / bitmap.width);
+  const w = Math.max(1, Math.round(bitmap.width * scale)), h = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
+  canvas.getContext('2d')!.drawImage(bitmap, 0, 0, w, h);
+  const out: Blob = await new Promise((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('encode failed')), 'image/webp', 0.82));
+  const dataUrl: string = await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result)); r.onerror = reject; r.readAsDataURL(out); });
+  return { originalBytes, optimizedBytes: out.size, originalWidth: bitmap.width, originalHeight: bitmap.height, width: w, height: h, ms: Math.round(performance.now() - started), dataUrl };
+}
+
+function Join({ sessionId, joinToken }: { sessionId: string; joinToken: string }) {
+  const [status, setStatus] = useState('Joining session…');
+  const [done, setDone] = useState(0);
+  const nodeRef = useRef<string>('');
+  useEffect(() => {
+    let stop = false;
+    (async () => {
+      try {
+        const name = /Mobi|Android|iPhone/i.test(navigator.userAgent) ? 'Helper phone' : 'Helper computer';
+        const r = await api(`/api/sessions/${sessionId}/join`, { method: 'POST', body: JSON.stringify({ joinToken, name, cores: navigator.hardwareConcurrency }) });
+        nodeRef.current = r.nodeId;
+        setStatus('Connected. This device is now a compute node — keep this tab open.');
+        while (!stop) {
+          try {
+            const { task } = await api(`/api/sessions/${sessionId}/tasks/next?nodeId=${nodeRef.current}`);
+            if (!task) { await new Promise(r2 => setTimeout(r2, 2000)); continue; }
+            setStatus(`Working: ${task.type} ${task.assetUrl.slice(0, 60)}…`);
+            try {
+              const result = await runTask(task);
+              await api(`/api/sessions/${sessionId}/tasks/${task.id}/result`, { method: 'POST', body: JSON.stringify({ nodeId: nodeRef.current, result }) });
+              setDone(d => d + 1); setStatus('Task done. Waiting for the next one…');
+            } catch (e: any) {
+              await api(`/api/sessions/${sessionId}/tasks/${task.id}/result`, { method: 'POST', body: JSON.stringify({ nodeId: nodeRef.current, error: e.message }) }).catch(() => {});
+              setStatus(`Task failed: ${e.message}`);
+            }
+          } catch (e: any) { setStatus(e.message); await new Promise(r2 => setTimeout(r2, 3000)); }
+        }
+      } catch (e: any) { setStatus(e.message); }
+    })();
+    return () => { stop = true; };
+  }, [sessionId, joinToken]);
+  return (
+    <Shell right={<Badge>{done} tasks done</Badge>}>
+      <Card className="mx-auto max-w-xl">
+        <CardHeader><CardTitle>Helper node</CardTitle><CardDescription>Your device is lending its CPU to shrink heavy website graphics for a phone.</CardDescription></CardHeader>
+        <CardContent className="space-y-3">
+          <p className="rounded-md bg-surface-container-low px-3 py-2 text-sm">{status}</p>
+          <p className="text-sm text-on-surface-variant">Session <code>{sessionId}</code> · {navigator.hardwareConcurrency ?? '?'} cores reported. Nothing is installed and no files are kept on this device.</p>
+        </CardContent>
+      </Card>
+    </Shell>
+  );
+}
+
+export default function App() {
+  const m = location.pathname.match(/^\/join\/([^.]+)\.(.+)$/);
+  if (m) return <Join sessionId={m[1]} joinToken={m[2]} />;
+  return <Host />;
+}

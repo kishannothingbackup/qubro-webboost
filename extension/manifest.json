@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Qubro WebBoost",
+  "version": "0.1.0",
+  "description": "Detect heavy images/models on a page, send them to your Qubro WebBoost helper devices for mobile optimization, and swap in the lighter versions.",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "action": { "default_popup": "popup.html", "default_title": "Qubro WebBoost" },
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" }]
+}
