@@ -28,9 +28,13 @@ mobile phones with less lag**.
   another device. WebBoost offloads the heavy graphical *asset* work —
   decode, resize, re-encode, model inspection, prefetch — which is where
   most mobile lag and data cost on graphical sites comes from.
-- Sessions are **in-memory** (the deliberate simplification replacing
-  Qubro's Prisma/Postgres + manual `DATABASE_URL` step). Restarting the
-  backend, or a serverless cold start, ends live sessions. Create a new one.
+- Sessions persist in a **private Vercel Blob store** connected to the
+  project (`BLOB_READ_WRITE_TOKEN` is provisioned automatically — still no
+  manual database step, replacing Qubro's Prisma/Postgres setup). Each
+  session is one JSON blob, so sessions survive serverless cold starts and
+  instance recycling. Trade-off: Blob is last-write-wins, so two mutations
+  in the same instant can race; clients poll and re-read. Locally / on a
+  long-lived host without the token, the store falls back to in-memory.
 - Asset fetching blocks private/localhost URLs (SSRF guard) and caps sizes
   (page 3 MB, asset 15 MB, result 10 MB).
 
@@ -44,16 +48,17 @@ mobile phones with less lag**.
 ## Local dev
 
 ```bash
-cd backend && npm install && npm start        # :4000, no database needed
+cd backend && npm install && npm start        # :4000, in-memory locally; set BLOB_READ_WRITE_TOKEN for Blob persistence
 cd frontend && npm install && npm run dev     # :5173, proxies /api to :4000
 ```
 
 ## Deployment (free)
 
 - **Frontend + API:** one Vercel project (Hobby). `vercel.json` builds the
-  frontend and serves `api/index.js` as a serverless function with the same
-  in-memory store; the UI polls REST, so no long-lived socket server or
-  database is required in production.
+  frontend and serves `api/index.js` as a serverless function; sessions
+  persist in a private Vercel Blob store connected to the project
+  (`qubro-webboost-sessions`, free tier). The UI polls REST, so no
+  long-lived socket server is required in production.
 - **Long-lived backend (optional):** `backend/` runs anywhere free that
   keeps a Node process alive (e.g. Render free tier): build none, start
   `node src/server.js`, no env vars required. Socket.IO then pushes change

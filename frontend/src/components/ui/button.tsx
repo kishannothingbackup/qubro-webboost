@@ -5,7 +5,7 @@ import { cn } from '../../lib/utils';
 
 /** Export buttons: rounded (8px), primary zinc fill / white secondary, label-lg. */
 const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-gutter-sm whitespace-nowrap rounded border font-label text-label-lg transition-colors duration-state-change focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40',
+  'inline-flex items-center justify-center gap-gutter-sm whitespace-nowrap rounded border font-label text-label-lg transition-colors duration-state-change focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60',
   {
     variants: {
       variant: {

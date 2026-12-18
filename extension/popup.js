@@ -19,12 +19,15 @@ $('go').addEventListener('click', async () => {
     }).then(r => r.json());
     if (created.error) return status(created.error);
     status(`Sent ${created.tasks.length} tasks. Waiting for helpers to finish…`);
+    const mine = new Set(created.tasks.map(t => t.id));
     for (let i = 0; i < 60; i++) {
       await new Promise(r => setTimeout(r, 3000));
       const s = await fetch(`${backend}/api/sessions/${session}?token=${token}`).then(r => r.json());
-      const done = s.tasks.filter(t => t.status === 'done');
+      if (s.error) return status(s.error);
+      const myTasks = s.tasks.filter(t => mine.has(t.id));
+      const done = myTasks.filter(t => t.status === 'done' && t.result?.hasFile);
       status(`${done.length}/${created.tasks.length} optimized…`);
-      if (done.length >= created.tasks.length || s.tasks.every(t => ['done', 'failed'].includes(t.status))) {
+      if (myTasks.length && myTasks.every(t => ['done', 'failed'].includes(t.status))) {
         const map = {};
         for (const t of done) map[t.assetUrl] = `${backend}/api/sessions/${session}/tasks/${t.id}/download?token=${token}`;
         const { swapped } = await chrome.tabs.sendMessage(tab.id, { type: 'swap', map });
