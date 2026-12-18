@@ -8,7 +8,7 @@ import { Icon, LogoTile } from './components/common/Icon';
 const API = (import.meta.env.VITE_API_URL as string | undefined) ?? '';
 type Task = { id: string; type: string; assetUrl: string; targetWidth: number; status: string; error?: string;
   result?: { originalBytes?: number; optimizedBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; ms?: number; note?: string; hasFile?: boolean } };
-type NodeT = { id: string; name: string; cores?: number; online: boolean; tasksDone: number };
+type NodeT = { id: string; name: string; cores?: number; online: boolean; tasksDone: number; tasksFailed?: number };
 type Session = { id: string; url: string; nodes: NodeT[]; tasks: Task[] };
 type Asset = { url: string; type: string };
 
@@ -85,15 +85,17 @@ function Host() {
     setBusy(true); setMsg('Scanning page for heavy images and 3D models…');
     try {
       const r = await api(`/api/sessions/${session.id}/scan`, { method: 'POST', body: JSON.stringify({ hostToken: tokens.hostToken, url }) });
-      setAssets(r.assets); setMsg(r.assets.length ? `Found ${r.assets.length} graphical assets.` : 'No image/model assets found in the page HTML. Add asset URLs manually below.');
+      setAssets(r.assets); setMsg([r.note, r.assets.length ? `Found ${r.assets.length} graphical assets.` : 'No image/model assets found in the page HTML. Add asset URLs manually below.'].filter(Boolean).join(' '));
     } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
   }
   async function dispatch(list: Asset[]) {
     if (!session || !tokens || !list.length) return; setBusy(true);
     try {
-      await api(`/api/sessions/${session.id}/tasks`, { method: 'POST', body: JSON.stringify({ hostToken: tokens.hostToken, assets: list, targetWidth: width }) });
+      const r = await api(`/api/sessions/${session.id}/tasks`, { method: 'POST', body: JSON.stringify({ hostToken: tokens.hostToken, assets: list, targetWidth: width }) });
       const online = session.nodes.filter(n => n.online).length;
-      setMsg(online ? `Sent ${plural(list.length, 'task')} to ${plural(online, 'helper')}. Keep this tab open and watch results arrive.` : `Sent ${plural(list.length, 'task')}, but no helper is online yet — tasks will wait until a helper scans the QR and joins.`);
+      const sent = r.tasks?.length ?? list.length;
+      const base = online ? `Sent ${plural(sent, 'task')} to ${plural(online, 'helper')}. Keep this tab open and watch results arrive.` : `Sent ${plural(sent, 'task')}, but no helper is online yet — tasks will wait until a helper scans the QR and joins.`;
+      setMsg([...(r.notices ?? []), base].join(' '));
       await refresh();
     } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
   }
@@ -130,8 +132,8 @@ function Host() {
               </div>
             )}
             <div className="flex flex-col gap-2 sm:flex-row">
-              <input value={manual} onChange={e => setManual(e.target.value)} placeholder="…or paste one heavy image / .glb URL" className="h-10 flex-1 rounded-md border border-outline-variant bg-surface-container px-3 text-sm outline-none" />
-              <Button variant="secondary" disabled={busy || !session || !manual} onClick={() => dispatch([{ url: manual, type: /\.(glb|gltf)(\?|#|$)/i.test(manual) ? 'glb' : 'image' }])}>Send to helpers</Button>
+              <input value={manual} onChange={e => setManual(e.target.value)} placeholder="…or paste a heavy image / .glb URL, or a model page link (e.g. Sketchfab)" className="h-10 flex-1 rounded-md border border-outline-variant bg-surface-container px-3 text-sm outline-none" />
+              <Button variant="secondary" disabled={busy || !session || !manual} onClick={() => dispatch([{ url: manual.trim(), type: 'auto' }])}>Send to helpers</Button>
             </div>
           </CardContent>
         </Card>
@@ -152,7 +154,7 @@ function Host() {
               </div>
             )}
             <div className="w-full space-y-1 text-sm">
-              {session?.nodes.map(n => <div key={n.id} className="flex justify-between"><span><Icon name="smartphone" className="mr-1 text-[16px]" />{n.name}</span><Badge variant={n.online ? "success" : "muted"}>{n.online ? 'online' : 'offline'} · {n.tasksDone} done</Badge></div>)}
+              {session?.nodes.map(n => <div key={n.id} className="flex justify-between"><span><Icon name="smartphone" className="mr-1 text-[16px]" />{n.name}</span><Badge variant={n.online ? "success" : "muted"}>{n.online ? 'online' : 'offline'} · {n.tasksDone} done{(n.tasksFailed ?? 0) > 0 ? ` · ${n.tasksFailed} failed` : ''}</Badge></div>)}
               {session && !session.nodes.length && <p className="text-on-surface-variant">Waiting for the first helper…</p>}
             </div>
           </CardContent>
@@ -186,10 +188,20 @@ function Host() {
 async function runTask(task: Task) {
   const started = performance.now();
   const res = await fetch(`${API}/api/proxy?url=${encodeURIComponent(task.assetUrl)}`);
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `proxy ${res.status}`);
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Could not fetch that asset (proxy ${res.status}).`);
   const blob = await res.blob();
   const originalBytes = blob.size;
-  if (task.type === 'glb') {
+  if (!originalBytes) throw new Error('That link returned an empty file — nothing to optimize.');
+  const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+  const headText = new TextDecoder().decode(head).trimStart().toLowerCase();
+  const isHtml = headText.startsWith('<!doctype') || headText.startsWith('<html') || (res.headers.get('content-type') || '').includes('text/html');
+  if (isHtml) throw new Error('That link is a web page, not a direct image/model file. Send it from the dashboard asset field and its preview images will be queued instead.');
+  const isGlb = headText.startsWith('gltf');
+  const isImage = (head[0] === 0xff && head[1] === 0xd8) || (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) ||
+    headText.startsWith('gif8') || (headText.startsWith('riff') && new TextDecoder().decode(head.slice(8, 12)) === 'WEBP') ||
+    (res.headers.get('content-type') || '').startsWith('image/');
+  if (task.type === 'glb' || isGlb) {
+    if (!isGlb) throw new Error('That link is not a GLB model file. Paste a direct .glb URL — model page links cannot be downloaded without the site\'s API/auth.');
     const buf = await blob.arrayBuffer();
     const view = new DataView(buf);
     let note = 'GLB inspected';
@@ -202,12 +214,15 @@ async function runTask(task: Task) {
     return { originalBytes, optimizedBytes: originalBytes, ms: Math.round(performance.now() - started), note };
   }
   if (task.type === 'prefetch') return { originalBytes, optimizedBytes: originalBytes, ms: Math.round(performance.now() - started), note: 'prefetched & measured' };
-  const bitmap = await createImageBitmap(blob);
+  if (!isImage) throw new Error('That link is not an image file we can decode. Paste a direct image URL, or a page link and its preview images will be queued.');
+  let bitmap: ImageBitmap;
+  try { bitmap = await createImageBitmap(blob); }
+  catch { throw new Error('This helper could not decode that image (unsupported or corrupt file). Try a direct JPG/PNG/WebP URL.'); }
   const scale = Math.min(1, task.targetWidth / bitmap.width);
   const w = Math.max(1, Math.round(bitmap.width * scale)), h = Math.max(1, Math.round(bitmap.height * scale));
   const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
   canvas.getContext('2d')!.drawImage(bitmap, 0, 0, w, h);
-  const out: Blob = await new Promise((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('encode failed')), 'image/webp', 0.82));
+  const out: Blob = await new Promise((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('WebP encode failed on this helper.')), 'image/webp', 0.82));
   const dataUrl: string = await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result)); r.onerror = reject; r.readAsDataURL(out); });
   return { originalBytes, optimizedBytes: out.size, originalWidth: bitmap.width, originalHeight: bitmap.height, width: w, height: h, ms: Math.round(performance.now() - started), dataUrl };
 }

@@ -109,6 +109,68 @@ async function fetchCapped(rawUrl, maxBytes, timeoutMs = 15000) {
   } finally { clearTimeout(t); }
 }
 
+
+// ---- Content classification by magic bytes + Content-Type, never URL guess.
+// A page link (e.g. a Sketchfab model page) must never be fed to an image
+// decoder; HTML is detected here and handled as a page instead. ----
+export function classifyContent(buf, contentType = '') {
+  const ct = String(contentType).toLowerCase();
+  if (!buf || buf.length === 0) return { kind: 'empty', mime: null };
+  const head = buf.subarray(0, 512);
+  const text = head.toString('utf8').trimStart().toLowerCase();
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { kind: 'image', mime: 'image/jpeg' };
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]))) return { kind: 'image', mime: 'image/png' };
+  if (text.startsWith('gif87a') || text.startsWith('gif89a')) return { kind: 'image', mime: 'image/gif' };
+  if (buf.subarray(0,4).toString() === 'RIFF' && buf.subarray(8,12).toString() === 'WEBP') return { kind: 'image', mime: 'image/webp' };
+  if (buf.subarray(4,8).toString() === 'ftyp' && /avif|avis|heic|heix|mif1/.test(buf.subarray(8,16).toString())) return { kind: 'image', mime: 'image/avif' };
+  if (buf.subarray(0,4).toString() === 'glTF') return { kind: 'glb', mime: 'model/gltf-binary' };
+  if (text.startsWith('<!doctype html') || text.startsWith('<html') || text.startsWith('<head') || ct.includes('text/html')) return { kind: 'html', mime: 'text/html' };
+  if (ct.startsWith('image/')) return { kind: 'image', mime: ct.split(';')[0] };
+  if (ct.includes('gltf') || ct.includes('model/')) return { kind: 'glb', mime: ct.split(';')[0] };
+  return { kind: 'other', mime: ct.split(';')[0] || null };
+}
+const isSketchfabPage = (u) => /(^|\.)sketchfab\.com$/i.test(new URL(u).hostname) || /(^|\.)skfb\.ly$/i.test(new URL(u).hostname);
+
+// Extract heavy graphical assets from page HTML: social preview images first
+// (og:image / twitter:image — for Sketchfab these are the model thumbnails),
+// then img/srcset/poster/data-src, then Sketchfab thumbnail URLs embedded in
+// page JSON. Avatars/icons/favicons are skipped.
+export function extractPageAssets(html, finalUrl, cap = 60) {
+  const ordered = [];
+  const seen = new Set();
+  const add = (raw) => {
+    if (!raw || ordered.length >= cap) return;
+    try {
+      const u = new URL(String(raw).replace(/&amp;/g, '&').replace(/\\u0026/g, '&'), finalUrl);
+      if (!safeUrl(u.href)) return;
+      if (/\/(avatars?|favicon|icons?|sprites?)\//i.test(u.pathname) || /favicon/i.test(u.pathname)) return;
+      if (seen.has(u.href)) return;
+      seen.add(u.href);
+      ordered.push({ url: u.href, type: /\.(glb|gltf)(\?|#|$)/i.test(u.href) ? 'glb' : 'image' });
+    } catch {}
+  };
+  let m;
+  const metaRe = /<meta[^>]+(?:property|name)\s*=\s*["'](?:og:image(?::url)?|twitter:image(?::src)?)["'][^>]*>/gi;
+  while ((m = metaRe.exec(html))) { const c = /content\s*=\s*["']([^"']+)["']/i.exec(m[0]); if (c) add(c[1]); }
+  const attrRe = /(?:src|data-src|poster|href)\s*=\s*["']([^"']+)["']/gi;
+  while ((m = attrRe.exec(html)) && ordered.length < cap) {
+    if (/\.(png|jpe?g|webp|avif|gif|glb|gltf)(\?|#|$)/i.test(m[1])) add(m[1]);
+  }
+  const srcsetRe = /srcset\s*=\s*["']([^"']+)["']/gi;
+  while ((m = srcsetRe.exec(html)) && ordered.length < cap) {
+    const parts = m[1].split(',').map(x => x.trim().split(/\s+/)).filter(x => x[0]);
+    parts.sort((a, b) => (parseInt(b[1]) || 0) - (parseInt(a[1]) || 0));
+    if (parts[0]) add(parts[0][0]);
+  }
+  // Sketchfab thumbnails embedded in JSON (often HTML-escaped).
+  const thumbRe = /https:\\?\/\\?\/media\.sketchfab\.com\\?\/models\\?\/[a-f0-9]+\\?\/thumbnails\\?\/[a-f0-9]+\\?\/(\d+)x(\d+)\.(?:jpe?g|png|webp)/gi;
+  const thumbs = [];
+  while ((m = thumbRe.exec(html))) thumbs.push({ url: m[0].replace(/\\\//g, '/'), area: Number(m[1]) * Number(m[2]) });
+  thumbs.sort((a, b) => b.area - a.area);
+  for (const t of thumbs.slice(0, 4)) add(t.url);
+  return ordered;
+}
+
 export function createApp() {
   const app = express();
   app.use(cors());
@@ -118,7 +180,10 @@ export function createApp() {
     id: s.id, url: s.url, createdAt: s.createdAt,
     nodes: s.nodes.map(n => ({
       id: n.id, name: n.name, cores: n.cores, joinedAt: n.joinedAt,
-      lastSeen: n.lastSeen, tasksDone: n.tasksDone, online: now() - n.lastSeen < 15000,
+      lastSeen: n.lastSeen, tasksDone: n.tasksDone, tasksFailed: n.tasksFailed ?? 0,
+      // A helper running a long task does not poll; 45s avoids it reading
+      // 'offline' immediately after finishing/failing work.
+      online: now() - n.lastSeen < 45000,
     })),
     tasks: s.tasks.map(t => ({
       ...t,
@@ -164,7 +229,7 @@ export function createApp() {
     const node = {
       id: id(6), nodeToken: id(16),
       name: String(req.body?.name || 'Helper device').slice(0, 60),
-      cores: req.body?.cores ?? null, joinedAt: now(), lastSeen: now(), tasksDone: 0,
+      cores: req.body?.cores ?? null, joinedAt: now(), lastSeen: now(), tasksDone: 0, tasksFailed: 0,
     };
     s.nodes.push(node);
     await saveSession(s);
@@ -180,34 +245,29 @@ export function createApp() {
     res.json({ ok: true, pending: s.tasks.filter(t => t.status === 'pending').length });
   });
 
-  // Scan a page for heavy graphical assets (images + 3D models).
+  // Scan a page for heavy graphical assets (images + 3D models). If the
+  // target itself is a direct image/model file, return it as the one asset.
   app.post('/api/sessions/:id/scan', async (req, res) => {
     const s = await withSession(req, res); if (!s) return;
     if (!timingSafeEq(req.body?.hostToken, s.hostToken)) return res.status(403).json({ error: 'bad host token' });
     const target = safeUrl(req.body?.url || s.url);
     if (!target) return res.status(400).json({ error: 'enter a public http(s) website URL' });
     try {
-      const { res: page, buf, finalUrl } = await fetchCapped(target.href, 3 * 1024 * 1024);
-      const html = buf.toString('utf8');
-      const found = new Set();
-      const re = /(?:src|href|data-src|poster)\s*=\s*["']([^"']+)["']/gi;
-      let m;
-      while ((m = re.exec(html)) && found.size < 60) {
-        try {
-          const u = new URL(m[1], finalUrl);
-          if (/\.(png|jpe?g|webp|avif|gif|glb|gltf)(\?|#|$)/i.test(u.href) && safeUrl(u.href)) found.add(u.href);
-        } catch {}
-      }
-      const re2 = /srcset\s*=\s*["']([^"']+)["']/gi;
-      while ((m = re2.exec(html)) && found.size < 60) {
-        for (const part of m[1].split(',')) {
-          const u0 = part.trim().split(/\s+/)[0];
-          try { const u = new URL(u0, finalUrl); if (safeUrl(u.href)) found.add(u.href); } catch {}
-        }
-      }
+      const { res: page, buf, finalUrl } = await fetchCapped(target.href, 15 * 1024 * 1024);
+      const kind = classifyContent(buf, page.headers.get('content-type'));
       s.url = finalUrl;
       await saveSession(s);
-      res.json({ url: finalUrl, status: page.status, assets: [...found].map(u => ({ url: u, type: /\.(glb|gltf)(\?|#|$)/i.test(u) ? 'glb' : 'image' })) });
+      if (kind.kind === 'image' || kind.kind === 'glb') {
+        return res.json({ url: finalUrl, status: page.status, note: 'That link is a direct file, not a page — queued as a single asset.', assets: [{ url: finalUrl, type: kind.kind }] });
+      }
+      if (kind.kind !== 'html') {
+        return res.json({ url: finalUrl, status: page.status, assets: [], note: `That link did not return a web page or a direct image/model file (upstream ${page.status}, ${kind.mime || 'unknown type'}), so there is nothing to scan. Try again in a moment.` });
+      }
+      const assets = extractPageAssets(buf.toString('utf8'), finalUrl);
+      const note = isSketchfabPage(finalUrl)
+        ? 'Sketchfab model page: queued its preview images. The model file itself needs Sketchfab API/auth and cannot be fetched from a page link.'
+        : undefined;
+      res.json({ url: finalUrl, status: page.status, assets, note });
     } catch (e) { res.status(502).json({ error: `could not fetch page: ${e.message}` }); }
   });
 
@@ -216,18 +276,47 @@ export function createApp() {
     if (!timingSafeEq(req.body?.hostToken, s.hostToken)) return res.status(403).json({ error: 'bad host token' });
     const assets = Array.isArray(req.body?.assets) ? req.body.assets : [{ url: req.body?.assetUrl, type: req.body?.type }];
     const created = [];
-    for (const a of assets.slice(0, 30)) {
-      if (!a?.url || !safeUrl(a.url)) continue;
-      const task = {
-        id: id(6), type: a.type === 'glb' ? 'glb' : a.type === 'prefetch' ? 'prefetch' : 'image',
-        assetUrl: a.url, targetWidth: Math.min(2560, Math.max(320, Number(req.body?.targetWidth) || 1080)),
-        status: 'pending', createdAt: now(), claimedBy: null, result: null, error: null,
-      };
+    const notices = [];
+    const targetWidth = Math.min(2560, Math.max(320, Number(req.body?.targetWidth) || 1080));
+    const queue = (url, type) => {
+      const task = { id: id(6), type, assetUrl: url, targetWidth, status: 'pending', createdAt: now(), claimedBy: null, result: null, error: null };
       s.tasks.push(task); created.push(task);
+    };
+    for (const a of assets.slice(0, 30)) {
+      if (!a?.url || !safeUrl(a.url)) { if (a?.url) notices.push(`Skipped invalid or private URL: ${a.url}`); continue; }
+      const looksDirect = /\.(png|jpe?g|webp|avif|gif|glb|gltf)(\?|#|$)/i.test(a.url);
+      // Assets found by scan / extension already look like direct files.
+      // Anything else (short links, page URLs) is probed by content first,
+      // so an HTML page is never queued as an "image" task.
+      if (looksDirect && a.type && a.type !== 'auto') { queue(a.url, a.type === 'glb' ? 'glb' : a.type === 'prefetch' ? 'prefetch' : 'image'); continue; }
+      try {
+        const { res: up, buf, finalUrl } = await fetchCapped(a.url, 15 * 1024 * 1024, 25000);
+        if (!up.ok) { notices.push(`Could not fetch ${a.url} (upstream ${up.status}).`); continue; }
+        const kind = classifyContent(buf, up.headers.get('content-type'));
+        if (kind.kind === 'image' || kind.kind === 'glb') { queue(finalUrl, kind.kind); continue; }
+        if (kind.kind === 'html') {
+          const found = extractPageAssets(buf.toString('utf8'), finalUrl, 12)
+            .filter(x => !/\/(avatars?)\//i.test(x.url)).slice(0, 6);
+          if (found.length) {
+            for (const f of found) queue(f.url, f.type);
+            notices.push(isSketchfabPage(finalUrl)
+              ? `That was a Sketchfab model page, not a direct file — queued its ${found.length} preview image(s) instead. The model file itself needs Sketchfab API/auth, so it cannot be fetched from a page link; paste a direct .glb URL if you have one.`
+              : `That was a web page, not a direct file — queued ${found.length} heavy image(s) found on it instead.`);
+          } else {
+            notices.push(isSketchfabPage(finalUrl)
+              ? 'That is a Sketchfab model page with no preview images we could read. A direct image/.glb URL is needed — Sketchfab model downloads require their API/auth.'
+              : 'That link is a web page with no heavy images we could find. Paste a direct image or .glb URL instead.');
+          }
+          continue;
+        }
+        notices.push(kind.kind === 'empty'
+          ? `That link returned an empty file, so there is nothing to optimize: ${a.url}`
+          : `That link is not an image, model, or web page we can use (${kind.mime || 'unknown type'}): ${a.url}`);
+      } catch (e) { notices.push(`Could not fetch ${a.url}: ${e.message}`); }
     }
-    if (!created.length) return res.status(400).json({ error: 'no valid public asset URLs' });
+    if (!created.length) return res.status(400).json({ error: notices.join(' ') || 'no valid public asset URLs', notices });
     await saveSession(s);
-    res.status(201).json({ tasks: created });
+    res.status(201).json({ tasks: created, notices });
   });
 
   app.get('/api/sessions/:id/tasks/next', async (req, res) => {
@@ -250,7 +339,7 @@ export function createApp() {
     if (!task) return res.status(404).json({ error: 'task not found' });
     if (task.claimedBy !== node.id) return res.status(403).json({ error: 'task was not claimed by this node' });
     node.lastSeen = now();
-    if (req.body?.error) { task.status = 'failed'; task.error = String(req.body.error).slice(0, 300); }
+    if (req.body?.error) { task.status = 'failed'; task.error = String(req.body.error).slice(0, 300); node.tasksFailed = (node.tasksFailed ?? 0) + 1; }
     else {
       const r = req.body?.result ?? {};
       if (r.dataUrl && r.dataUrl.length > 10 * 1024 * 1024) return res.status(413).json({ error: 'result too large' });
@@ -280,13 +369,20 @@ export function createApp() {
   });
 
   // Asset proxy so helper nodes are not blocked by CORS when fetching assets.
+  // Content is classified by magic bytes: HTML pages and empty bodies are
+  // rejected with a clear error instead of reaching an image decoder.
   app.get('/api/proxy', async (req, res) => {
     const target = safeUrl(String(req.query.url || ''));
     if (!target) return res.status(400).json({ error: 'bad or private URL' });
     try {
-      const { res: up, buf } = await fetchCapped(target.href, 15 * 1024 * 1024, 25000);
-      if (!up.ok) return res.status(502).json({ error: `upstream ${up.status}` });
-      res.setHeader('Content-Type', up.headers.get('content-type') || 'application/octet-stream');
+      const { res: up, buf, finalUrl } = await fetchCapped(target.href, 15 * 1024 * 1024, 25000);
+      if (!up.ok) return res.status(502).json({ error: `upstream ${up.status} for ${finalUrl}` });
+      const kind = classifyContent(buf, up.headers.get('content-type'));
+      if (kind.kind === 'html') return res.status(415).json({ error: 'That link is a web page, not a direct image/model file. Send it from the dashboard asset field and its preview images will be queued instead.' });
+      if (kind.kind === 'empty') return res.status(502).json({ error: 'That link returned an empty file — nothing to optimize.' });
+      if (kind.kind === 'other') return res.status(415).json({ error: `That link is not an image or model file (${kind.mime || 'unknown type'}).` });
+      res.setHeader('Content-Type', kind.mime || 'application/octet-stream');
+      res.setHeader('X-Asset-Type', kind.kind);
       res.setHeader('X-Original-Bytes', String(buf.length));
       res.send(buf);
     } catch (e) { res.status(502).json({ error: e.message }); }

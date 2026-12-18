@@ -36,7 +36,12 @@ mobile phones with less lag**.
   in the same instant can race; clients poll and re-read. Locally / on a
   long-lived host without the token, the store falls back to in-memory.
 - Asset fetching blocks private/localhost URLs (SSRF guard) and caps sizes
-  (page 3 MB, asset 15 MB, result 10 MB).
+  (asset/page 15 MB, result 10 MB). Assets are classified by content
+  (magic bytes + Content-Type), never by URL guess: pasting a *page* link
+  (e.g. a Sketchfab model page) queues that page's preview images instead
+  of feeding HTML to an image decoder. Sketchfab model files themselves
+  require their API/auth and cannot be fetched from a page link — paste a
+  direct `.glb` URL for model inspection.
 
 ## Structure
 
